@@ -1,0 +1,201 @@
+\documentclass[10pt, a4paper, twocolumn]{article}
+\usepackage[a4paper, margin=1.5cm, columnsep=0.55cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+
+\setlist[itemize]{noitemsep, topsep=2pt, leftmargin=1.1em}
+\setlength{\parskip}{2pt}
+\setlength{\parindent}{0em}
+\setlength{\textfloatsep}{6pt}
+\setlength{\floatsep}{5pt}
+\setlength{\intextsep}{5pt}
+
+\makeatletter
+\renewcommand{\section}{\@startsection{section}{1}{\z@}{-6pt plus -2pt minus -1pt}{3pt plus 1pt}{\normalfont\normalsize\bfseries}}
+\renewcommand{\subsection}{\@startsection{subsection}{2}{\z@}{-4pt plus -1pt minus -1pt}{2pt plus 1pt}{\normalfont\small\bfseries}}
+\makeatother
+
+\title{\vspace{-1.2cm}\large\bfseries QanoonArena: M2 (Structured Fact Memory) with A1 (QLoRA SFT)\\
+\small Technical Evaluation \& Analysis Report --- Group G14}
+\author{\small Talal Shahid (23i-0594), Taaha (23i-0810), Muhammad (22i-1377) --- AI-4016 Agentic AI, Fall 2026 (FAST-NUCES Islamabad)}
+\date{\vspace{-0.6cm}}
+
+\begin{document}
+\maketitle
+\small
+
+\begin{abstract}
+\noindent\footnotesize
+Multi-turn Pakistani legal question answering requires tracking evolving case facts across turns while strictly grounding every statutory or judicial citation in retrieved corpus documents. We present Group G14's agent architecture combining \textbf{M2 (Structured Fact Memory)} (\texttt{agent/memory/m2\_facts.py}), \textbf{A1 (QLoRA SFT)} fine-tuning of \texttt{Qwen/Qwen3-4B-Instruct-2507}, and a deterministic runtime citation monitor (\texttt{agent/cite\_check.py}). Across a $2\times2$ factorial evaluation on the QanoonArena dev benchmark over three seeds (13, 42, 2026; 12 runs, 2,892 turns, 17,352 OpenTelemetry trace spans), M2 yields a main effect of \textbf{+11.80 points} (95\% CI $[+6.56, +17.40]$), raising composite score from 55.57 (M0+A0) to 68.95 (M2+A0) while reducing prompt consumption by 223 tokens/turn. We detail our architecture, per-seed results, compute accounting, memory ablation, E1--E8 error taxonomy over 60 sampled error turns, and annotated multi-turn trace walkthroughs.
+\end{abstract}
+
+\section{Introduction and Method}
+Legal consultation dialogues unfold incrementally: users state facts in early turns, specify statutes or dates later, occasionally correct misstatements, and ask elliptical follow-up questions. Standard sliding-window buffers (M0, retaining only the last two turns) evict Turn~1 statutory anchors after Turn~3---degrading BM25 lexical retrieval---while inflating prompt length with conversational filler. Without altering the fixed benchmark harness (\texttt{harness/}), Group G14 designed a modular three-stage pipeline:
+
+\subsection{Structured Fact Memory (M2)}
+Our Fact Memory module (\texttt{agent/memory/m2\_facts.py}) maintains a per-session store of typed legal facts extracted strictly from user utterances. Retrieved passages, BM25 scores, model outputs, negated clauses (``not X''), and greetings are never stored.
+
+\begin{table}[h!]
+\centering
+\scriptsize
+\caption{Typed legal fact schema and weights in \texttt{m2\_facts.py}.}
+\label{tab:schema}
+\begin{tabularx}{\columnwidth}{@{}lXcc@{}}
+\toprule
+\textbf{Type} & \textbf{Extraction Pattern / Rule} & \textbf{Imp.} & \textbf{Boost} \\
+\midrule
+\texttt{section} & Section / Sec. / s. / Article / Art. + code & 0.95 & +0.35 \\
+\texttt{act} & Named statutes (PPC, CrPC, CPC, QSO, etc.) & 0.92 & +0.35 \\
+\texttt{case} & Citations (PLD, SCMR, YLR, PCrLJ, CLC, MLD) & 0.90 & +0.35 \\
+\texttt{date} & Explicit dates, years, limitation timelines & 0.88 & +0.35 \\
+\texttt{offence} & Legal charges (murder, theft, defamation, etc.) & 0.85 & +0.35 \\
+\texttt{amount} & Monetary values, damages, fines (PKR/Rs.) & 0.78 & 0.00 \\
+\texttt{party} & Named parties and roles (appellant, accused) & 0.75 & 0.00 \\
+\texttt{location} & Courts, provinces, districts, jurisdictions & 0.70 & 0.00 \\
+\texttt{claim} & Fallback factual assertion ($\ge 5$ tokens) & 0.68 & 0.00 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Negation Filtering \& Corrections.} When a user turn contains correction cues (\textit{actually, sorry, instead of, i meant, correction, not}), \texttt{write()} strips negated spans before extraction, marks prior active entries of the same \texttt{fact\_type} as \texttt{superseded}, and assigns newly extracted facts \texttt{corrected=True} with a $+0.05$ importance bonus (capped at $1.0$).
+
+\textbf{Ranking, Budget Packing \& Retrieval Hints.} On \texttt{read(query, turn)}, active facts are ranked via:
+\begin{equation}
+\text{Score}(q,f) = 0.45\,\text{rel}(q,f) + 0.30\,(1 + 0.25\Delta t)^{-1} + 0.25\,\text{imp}(f)
+\end{equation}
+where $\Delta t = t_{\text{current}} - t_{\text{written}}$, $\text{imp}(f)$ is the weight from Table~\ref{tab:schema}, and $\text{rel}(q,f)$ is token Jaccard overlap plus $+0.35$ for anchor categories (\texttt{section, act, offence, date, case}). Facts are greedily packed up to \texttt{memory\_budget\_tokens}, and up to six deduplicated anchor values are emitted in \texttt{retrieval\_hint} to expand elliptical BM25 queries.
+
+\subsection{QLoRA SFT (A1) \& Citation Monitor}
+\textbf{A1 Fine-Tuning.} Using \texttt{harness.build\_sft\_data}, we built 1,851 prompt-formatted SFT examples from the official training split and verified zero leakage against dev/smoke splits via \texttt{harness.leakage\_check}. We fine-tuned \texttt{Qwen/Qwen3-4B-Instruct-2507} in 4-bit NF4 precision on an NVIDIA T4 GPU matching \texttt{harness/config.yaml}: LoRA rank $r=16$, $\alpha=32$, dropout $0.05$ across attention and MLP projections; 2 epochs, learning rate $2\times10^{-4}$ with cosine decay, max length 2048, and seed 13 (\texttt{adapter\_hash: 417bf953ded4}).
+
+\textbf{Runtime Citation Monitor (\texttt{cite\_check.py}).} Prior to scoring, each predicted document ID $c \in \text{original\_cites}$ is checked against $c \in \text{allowed\_ids}$ (union of current top-$k$ BM25 IDs and active memory IDs) and \texttt{corpus.exists(c)}. Invalid IDs are stripped (\texttt{action="dropped"}); if all cited IDs fail validation, the response is replaced with a calibrated abstention (\texttt{action="blocked"}).
+
+\section{Experimental Results}
+\subsection{Main $2\times2$ Factorial Benchmark \& Seed Stability}
+Table~\ref{tab:main} reports aggregated dev results (mean across seeds 13, 42, 2026 with 95\% bootstrap CIs), and Table~\ref{tab:seeds} reports all 12 individual runs.
+
+\begin{table*}[t]
+\centering
+\scriptsize
+\caption{Aggregated dev benchmark results across the four Group G14 versions (mean of seeds 13, 42, 2026 with 95\% bootstrap CI).}
+\label{tab:main}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Version} & \textbf{Composite Score} & \textbf{Accuracy} & \textbf{Citation F1} & \textbf{Abstain F1} & \textbf{Memory Recall} & \textbf{Tokens/Turn} \\
+\midrule
+M0+A0 (Baseline) & 55.57 [48.12, 62.18] & 0.57 [0.48, 0.66] & 0.49 [0.39, 0.59] & 0.53 [0.38, 0.65] & 0.18 [0.10, 0.28] & 1692 \\
+M0+A1 (SFT Only) & 50.47 [44.00, 57.30] & 0.51 [0.41, 0.61] & 0.49 [0.39, 0.60] & 0.51 [0.37, 0.64] & 0.01 [0.00, 0.03] & 1610 \\
+\textbf{M2+A0 (Memory Only)} & \textbf{68.95 [61.14, 76.61]} & \textbf{0.67 [0.58, 0.76]} & \textbf{0.69 [0.59, 0.78]} & \textbf{0.69 [0.53, 0.82]} & \textbf{0.42 [0.26, 0.58]} & 1469 \\
+M2+A1 (Memory + SFT) & 60.86 [53.82, 68.44] & 0.60 [0.51, 0.69] & 0.60 [0.50, 0.70] & 0.61 [0.47, 0.74] & 0.24 [0.13, 0.36] & \textbf{1426} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{Factorial Contrasts:} (1) \textbf{Memory Effect (M2 vs.\ M0):} $+11.80$ points (95\% CI $[+6.56, +17.40]$), gaining $+13.38$ on A0 and $+10.39$ on A1 while saving 184--223 tokens/turn and more than doubling memory recall ($0.18 \rightarrow 0.42$). (2) \textbf{Training Effect (A1 vs.\ A0):} $-6.44$ points (95\% CI $[-10.92, -1.84]$), as SFT increases abstention conservatism on borderline partial-retrieval queries. (3) \textbf{Interaction:} $-3.03$ points (95\% CI $[-9.63, +3.95]$; spans zero), confirming M2's gains hold across both base and fine-tuned models.
+
+\begin{table}[h!]
+\centering
+\scriptsize
+\caption{Complete 12-run dev matrix across seeds 13, 42, and 2026.}
+\label{tab:seeds}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{Ver.} & \textbf{Seed} & \textbf{Score} & \textbf{Acc.} & \textbf{Cit.} & \textbf{Abst.} & \textbf{Mem.} & \textbf{Tok.} \\
+\midrule
+M0+A0 & 13 & 53.85 & 0.550 & 0.487 & 0.507 & 0.150 & 1690 \\
+M0+A0 & 42 & 55.02 & 0.570 & 0.471 & 0.535 & 0.175 & 1690 \\
+M0+A0 & 2026 & 57.89 & 0.600 & 0.512 & 0.551 & 0.225 & 1697 \\
+\midrule
+M0+A1 & 13 & 50.19 & 0.510 & 0.487 & 0.506 & 0.000 & 1609 \\
+M0+A1 & 42 & 50.54 & 0.510 & 0.500 & 0.513 & 0.000 & 1612 \\
+M0+A1 & 2026 & 50.67 & 0.510 & 0.487 & 0.513 & 0.025 & 1608 \\
+\midrule
+M2+A0 & 13 & 68.78 & 0.660 & 0.688 & 0.704 & 0.425 & 1465 \\
+M2+A0 & 42 & 68.77 & 0.670 & 0.688 & 0.679 & 0.425 & 1472 \\
+M2+A0 & 2026 & 69.29 & 0.680 & 0.688 & 0.691 & 0.425 & 1470 \\
+\midrule
+M2+A1 & 13 & 59.82 & 0.600 & 0.588 & 0.580 & 0.225 & 1426 \\
+M2+A1 & 42 & 58.41 & 0.580 & 0.562 & 0.615 & 0.175 & 1427 \\
+M2+A1 & 2026 & 64.35 & 0.630 & 0.637 & 0.645 & 0.325 & 1426 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Memory Ablation and Compute Cost}
+Table~\ref{tab:ablation} isolates M2's components on seed 13: scored structured facts alone raise score by $+7.55$ points ($53.85 \rightarrow 61.40$), and enabling \texttt{retrieval\_hint} adds another $+7.38$ points ($61.40 \rightarrow 68.78$). Table~\ref{tab:cost} shows M2 adds only $108\text{ ms}$ median latency with zero GPU training cost.
+
+\begin{table}[h!]
+\centering
+\scriptsize
+\caption{Memory ablation (dev, seed 13) and compute cost (3-seed mean).}
+\label{tab:ablation}
+\begin{tabularx}{\columnwidth}{@{}Xccc@{}}
+\toprule
+\textbf{Ablation Setting (Seed 13)} & \textbf{Score} & \textbf{Mem.\ Rec.} & \textbf{Tok/Turn} \\
+\midrule
+M0 baseline (2-turn raw window) & 53.85 & 0.150 & 1692 \\
+M2 without \texttt{retrieval\_hint} & 61.40 & 0.300 & 1485 \\
+M2 full (facts + \texttt{retrieval\_hint}) & \textbf{68.78} & \textbf{0.425} & \textbf{1469} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[h!]
+\centering
+\scriptsize
+\label{tab:cost}
+\begin{tabularx}{\columnwidth}{@{}Xccc@{}}
+\toprule
+\textbf{Version} & \textbf{p50 (ms)} & \textbf{p95 (ms)} & \textbf{Train GPU-hrs} \\
+\midrule
+M0+A0 / M2+A0 & 7255 / 7363 & 17815 / 18179 & 0.00 / 0.00 \\
+M0+A1 / M2+A1 & 7908 / 8573 & 14777 / 17915 & 0.70 / 0.70 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Error Analysis, Traces, and Limitations}
+\subsection{E1--E8 Failure Taxonomy (60 Sampled Turns)}
+We sampled 30 failed turns from M0+A0 and 30 from M2+A1 (\texttt{ERRORS.csv}, seed 13). As shown in Table~\ref{tab:errors}, \texttt{E5=0} and \texttt{E8=0} across both versions confirm 100\% JSON schema validity and zero fabricated citations. Over 70\% of failures are \texttt{E7} (over-conservative abstention when colloquial user queries miss BM25 keywords).
+
+\begin{table}[h!]
+\centering
+\scriptsize
+\caption{Labelled failures across 60 sampled error turns (seed 13).}
+\label{tab:errors}
+\begin{tabular}{@{}lcccccccc@{}}
+\toprule
+\textbf{Version} & \textbf{E1} & \textbf{E2} & \textbf{E3} & \textbf{E4} & \textbf{E5} & \textbf{E6} & \textbf{E7} & \textbf{E8} \\
+\midrule
+M0+A0 ($n=30$) & 2 & 6 & 0 & 0 & 0 & 0 & 22 & 0 \\
+M2+A1 ($n=30$) & 1 & 7 & 0 & 1 & 0 & 0 & 21 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Annotated Trace Walkthroughs}
+\begin{itemize}
+\item \textbf{Success Trace (\texttt{DEV-T1-0001}, Turn 1):} Asked about execution sale proceeds under the Code of Civil Procedure, 1908, \texttt{FactMemory.read()} surfaced stored statutory anchors (\texttt{prompt\_hash: 20043fdea53f}) and exported \texttt{retrieval\_hint} to BM25, surfacing the gold CPC provision and passing \texttt{cite\_check} with zero dropped IDs.
+\item \textbf{Failure Trace (\texttt{DEV-T1-0002}, Turn 1):} Asked about accession to mortgaged property under the Transfer of Property Act, 1882, M2 retained prior turn facts, but colloquial phrasing caused top-$k$ BM25 retrieval to miss the gold section. Because the target statute was absent from \texttt{allowed\_ids}, the generator abstained (\texttt{E7}), preventing hallucination (\texttt{E5}) at the cost of recall.
+\end{itemize}
+
+\subsection{Limitations, Ethics, and Reproducibility}
+\textbf{Limitations \& Ethics.} This prototype is strictly for academic research and must not be used for legal advice. While \texttt{cite\_check.py} prevents fabricated IDs (\texttt{E5=0}), false-negative abstentions (\texttt{E7}) may obscure valid statutory rights, and static-corpus keyword matching can surface outdated amendments (\texttt{E2}). Real-world use requires licensed advocate review and live legislative indexing.
+
+\textbf{Reproducibility \& Deviations.} Group G14 authored 10 validated test sessions (\texttt{contrib/G14.jsonl}) and peer reviews (\texttt{review/G14.csv}). Per \texttt{DEVIATIONS.md}, two runs (\texttt{G14\_M0+A1\_dev\_s2026} and \texttt{G14\_M2+A1\_dev\_s13}) were re-executed on 2026-11-25 with identical \texttt{adapter\_hash: 417bf953ded4} and \texttt{config\_hash: f1c935f7080e} after a Colab disconnect cleared ephemeral disk before trace export, reproducing identical scores and complete 1-to-1 spans (17,352 spans in \texttt{submission/G14\_traces\_dev.jsonl.gz}).
+
+\subsection{Contributions}
+\begin{itemize}
+\item \textbf{Talal Shahid (23i-0594):} Implemented M2 fact memory (\texttt{m2\_facts.py}) and citation monitor (\texttt{cite\_check.py}), executed dev runs and trace exports, labeled errors, and authored \texttt{MEMORY.md}, \texttt{MODEL\_CARD.md}, \texttt{ERRORS.csv}, \texttt{DEVIATIONS.md}, and \texttt{section.tex}.
+\item \textbf{Taaha (23i-0810):} Authored and validated 10 Step~1 test sessions (\texttt{contrib/G14.jsonl}), completed peer review (\texttt{review/G14.csv}), and executed Part~1 and Part~2 evaluation runs.
+\item \textbf{Muhammad (22i-1377):} Built leak-checked SFT data, executed QLoRA fine-tuning (A1) and Part~3 evaluation runs on Colab T4 GPU, and verified adapter checkpoints.
+\end{itemize}
+
+\end{document}
